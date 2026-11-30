@@ -7,6 +7,7 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write
@@ -65,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
-          for attempt in {1..12}; do
+          for attempt in {1..36}; do
             set +e
             registry_result="$(npm view "compose-agentsmd@${version}" version 2>&1)"
             registry_status=$?
@@ -82,9 +83,10 @@ jobs:
               printf '%s\n' "npm view failed after publish (not classified as propagation delay):" "${registry_result}" >&2
               exit "${registry_status}"
             fi
-            if [[ "${attempt}" -lt 12 ]]; then
+            if [[ "${attempt}" -lt 36 ]]; then
+              echo "npm has not exposed compose-agentsmd@${version} yet (check ${attempt}/36); retrying in 10 seconds."
               sleep 10
             fi
           done
-          echo "::error::compose-agentsmd@${version} was published but is not visible on npm after 12 checks."
+          echo "::error::compose-agentsmd@${version} was published but is not visible on npm after 36 checks (6 minutes)."
           exit 1
