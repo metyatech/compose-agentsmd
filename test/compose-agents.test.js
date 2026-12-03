@@ -1755,6 +1755,133 @@ itGitWorkspace(
     })
 );
 
+itGitWorkspace(
+  "local GitHub source uses remote HEAD for global outputs and its local profile",
+  () =>
+    withTempRoot((tempRoot) => {
+      const fixture = createGithubWorkspaceFixture(tempRoot);
+      prepareRemoteWriter(fixture);
+      commitFile(fixture.seedRoot, "rules/global/only.md", "# Only\nlatest", fixture.env);
+      runGit(["push", "origin", "main"], { cwd: fixture.seedRoot, env: fixture.env });
+      runGit(["remote", "set-url", "origin", "https://github.com/test-owner/test-repo.git"], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      writeFile(
+        path.join(fixture.workspaceRoot, "agent-profiles.json"),
+        JSON.stringify({ profiles: { base: { domains: ["local"] } } })
+      );
+      writeFile(
+        path.join(fixture.workspaceRoot, "rules", "domains", "local", "only.md"),
+        "# Local profile\nconfigured checkout"
+      );
+
+      const latestResult = runCli(["--json", "--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: fixture.env
+      });
+      const latestOutputs = JSON.parse(latestResult);
+      const expectedGlobals = Object.fromEntries(
+        latestOutputs.globalOutputs.map((output) => [
+          path.join(fixture.home, output.replace(/^~\//u, "")),
+          fs.readFileSync(path.join(fixture.home, output.replace(/^~\//u, "")), "utf8")
+        ])
+      );
+
+      writeFile(
+        path.join(fixture.projectRoot, "agent-ruleset.json"),
+        JSON.stringify(
+          { sources: [relSource(fixture.projectRoot, fixture.workspaceRoot)], profile: "base" },
+          null,
+          2
+        )
+      );
+      const dryRun = JSON.parse(
+        runCli(["--dry-run", "--json", "--root", fixture.projectRoot], {
+          cwd: repoRoot,
+          env: fixture.env
+        })
+      );
+      expect(dryRun.changes.filter((change) => change.scope === "global")).toHaveLength(5);
+      expect(
+        dryRun.changes
+          .filter((change) => change.scope === "global")
+          .every((change) => change.status === "unchanged")
+      ).toBe(true);
+
+      const applyPreviewTracePath = path.join(tempRoot, "apply-preview-git-trace.log");
+      const applyPreview = JSON.parse(
+        runCli(["apply-rules", "--dry-run", "--json", "--root", fixture.projectRoot], {
+          cwd: repoRoot,
+          env: { ...fixture.env, GIT_TRACE: applyPreviewTracePath }
+        })
+      );
+      expect(fs.existsSync(applyPreviewTracePath)).toBe(false);
+      expect(applyPreview.changes.filter((change) => change.scope === "global")).toHaveLength(5);
+      expect(
+        applyPreview.changes
+          .filter((change) => change.scope === "global")
+          .every((change) => change.status === "updated")
+      ).toBe(true);
+
+      const actual = JSON.parse(
+        runCli(["--json", "--root", fixture.projectRoot], { cwd: repoRoot, env: fixture.env })
+      );
+      expect(actual.changes).toEqual(dryRun.changes);
+      const repositoryOutput = fs.readFileSync(path.join(fixture.projectRoot, "AGENTS.md"), "utf8");
+      expect(repositoryOutput).toContain("# Local profile\nconfigured checkout");
+      for (const [outputPath, expected] of Object.entries(expectedGlobals)) {
+        expect(fs.readFileSync(outputPath, "utf8")).toBe(expected);
+      }
+
+      const gitTracePath = path.join(tempRoot, "local-source-read-only-git-trace.log");
+      const localOnlyEnv = { ...fixture.env, GIT_TRACE: gitTracePath };
+      const check = runCliStatus(["check", "--json", "--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: localOnlyEnv
+      });
+      const checkBudget = runCliStatus(["check-budget", "--json", "--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: localOnlyEnv
+      });
+      expect(check.status).toBe(0);
+      expect(JSON.parse(check.stdout).upToDate).toBe(true);
+      expect(checkBudget.status).toBe(0);
+      expect(fs.existsSync(gitTracePath)).toBe(false);
+
+      const apply = runCliStatus(["apply-rules", "--json", "--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: fixture.env
+      });
+      expect(apply.status).toBe(0);
+      for (const [outputPath, expected] of Object.entries(expectedGlobals)) {
+        expect(fs.readFileSync(outputPath, "utf8")).toBe(expected);
+      }
+
+      const protectedOutputs = Object.fromEntries(
+        Object.keys(expectedGlobals).map((outputPath, index) => {
+          const content = `existing global output ${index}\n`;
+          writeFile(outputPath, content);
+          return [outputPath, content];
+        })
+      );
+      const unavailableRemote = path.join(tempRoot, "unavailable.git");
+      const unavailableRemoteConfig = path.join(fixture.home, "unavailable-gitconfig");
+      writeFile(
+        unavailableRemoteConfig,
+        `[url "${unavailableRemote.replace(/\\/gu, "/")}"]\n\tinsteadOf = https://github.com/test-owner/test-repo.git\n`
+      );
+      const failedCompose = runCliStatus(["--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: { ...fixture.env, GIT_CONFIG_GLOBAL: unavailableRemoteConfig }
+      });
+      expect(failedCompose.status).not.toBe(0);
+      for (const [outputPath, expected] of Object.entries(protectedOutputs)) {
+        expect(fs.readFileSync(outputPath, "utf8")).toBe(expected);
+      }
+    })
+);
+
 it.each(["github:test-owner/test-repo", "github:test-owner/test-repo@latest"])(
   "compose resolves %s from remote HEAD rather than its semver tag",
   (source) =>

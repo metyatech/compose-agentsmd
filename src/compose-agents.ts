@@ -470,7 +470,9 @@ type ComposeOptions = {
   refresh?: boolean;
   dryRun?: boolean;
   inspectGlobalOutputs?: boolean;
+  resolveGlobalSources?: boolean;
   sourceContexts?: SourceContext[];
+  globalSourceContexts?: SourceContext[];
 };
 
 type OutputScope = "repository" | "global";
@@ -1014,6 +1016,55 @@ const resolveSourceContexts = (
     };
   });
 
+const parseGithubOrigin = (remoteUrl: string): string | null => {
+  const match = remoteUrl.match(
+    /^(?:(?:https?:\/\/|ssh:\/\/)(?:[^@/]+@)?|(?:[^@/]+@))github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/iu
+  );
+  if (!match?.[1] || !match[2]) {
+    return null;
+  }
+  return `github:${match[1]}/${match[2]}`;
+};
+
+const getLocalGithubOrigin = (context: SourceContext): string | null => {
+  if (context.source.startsWith("github:")) {
+    return null;
+  }
+  if (!fs.existsSync(path.join(context.sourceRoot, ".git"))) {
+    return null;
+  }
+
+  try {
+    const topLevel = execGit(["rev-parse", "--show-toplevel"], context.sourceRoot);
+    if (fs.realpathSync(topLevel) !== fs.realpathSync(context.sourceRoot)) {
+      return null;
+    }
+    const origin = execGit(["config", "--get", "remote.origin.url"], context.sourceRoot);
+    return parseGithubOrigin(origin);
+  } catch {
+    return null;
+  }
+};
+
+const resolveGlobalSourceContexts = (
+  sourceContexts: SourceContext[],
+  refresh: boolean
+): SourceContext[] =>
+  sourceContexts.map((context) => {
+    const githubSource = getLocalGithubOrigin(context);
+    if (!githubSource) {
+      return context;
+    }
+
+    const { rulesRoot, resolvedRef } = resolveGithubRulesRoot(githubSource, refresh);
+    return {
+      source: githubSource,
+      rulesRoot,
+      sourceRoot: path.dirname(rulesRoot),
+      resolvedRef
+    };
+  });
+
 const formatRuleSourcePath = (
   rulePath: string,
   context: SourceContext,
@@ -1255,7 +1306,8 @@ const collectRepositoryParts = (
 const measureEffectiveBudget = (
   projectRuleset: ProjectRuleset,
   rulesetDir: string,
-  sources: EditableSourceSnapshot[]
+  sources: EditableSourceSnapshot[],
+  authoritativeGlobalSources?: SourceContext[]
 ): EditableBudgetStatus => {
   const contexts: SourceContext[] = sources.map((source) => ({ ...source }));
   // Profile/domain validation is part of source validity even though this command
@@ -1263,10 +1315,12 @@ const measureEffectiveBudget = (
   collectRepositoryParts(contexts, projectRuleset.profile, rulesetDir);
   const actual = buildBudgetCheckResult(collectGlobalParts(contexts, rulesetDir), projectRuleset);
   const canonicalRoot = path.join(os.tmpdir(), "agent-rules-budget-canonical");
-  const canonicalContexts = contexts.map((context) => ({
-    ...context,
-    source: context.sourceRoot
-  }));
+  const canonicalContexts = contexts.map((context, index) => {
+    if (authoritativeGlobalSources && getLocalGithubOrigin(context)) {
+      return authoritativeGlobalSources[index];
+    }
+    return { ...context, source: context.sourceRoot };
+  });
   const canonical = buildBudgetCheckResult(
     collectGlobalParts(canonicalContexts, canonicalRoot),
     projectRuleset
@@ -1308,8 +1362,13 @@ const composeRuleset = (
   const sourceContexts =
     options.sourceContexts ??
     resolveSourceContexts(rulesetDir, projectRuleset.sources, options.refresh ?? false);
+  const globalSourceContexts =
+    options.globalSourceContexts ??
+    (options.resolveGlobalSources === false
+      ? sourceContexts
+      : resolveGlobalSourceContexts(sourceContexts, options.refresh ?? false));
 
-  const globalParts = collectGlobalParts(sourceContexts, rulesetDir);
+  const globalParts = collectGlobalParts(globalSourceContexts, rulesetDir);
   const repositoryParts = collectRepositoryParts(
     sourceContexts,
     projectRuleset.profile,
@@ -1742,7 +1801,8 @@ const runCheck = (rulesetPath: string, rootDir: string, args: CliArgs): void => 
   const result = composeRuleset(rulesetPath, rootDir, {
     refresh: args.refresh ?? false,
     dryRun: true,
-    inspectGlobalOutputs: false
+    inspectGlobalOutputs: false,
+    resolveGlobalSources: false
   });
 
   const staleFiles = result.outputChanges
@@ -1891,13 +1951,14 @@ const main = async (): Promise<void> => {
     const ruleset = readProjectRuleset(rulesetPath);
     const rulesetDir = path.dirname(rulesetPath);
     const editableSources = resolveEditableSources(rulesetDir, ruleset.sources, "read-only");
-    const budgetStatus = measureEffectiveBudget(ruleset, rulesetDir, editableSources);
-    revalidateAndEnforceBeforePush(budgetStatus);
 
     if (args.dryRun) {
+      const budgetStatus = measureEffectiveBudget(ruleset, rulesetDir, editableSources);
+      revalidateAndEnforceBeforePush(budgetStatus);
       const output = composeRuleset(rulesetPath, rootDir, {
         dryRun: true,
-        sourceContexts: editableSources
+        sourceContexts: editableSources,
+        globalSourceContexts: editableSources
       });
       const editableBudget = budgetStatus;
       if (args.json) {
@@ -1923,10 +1984,25 @@ const main = async (): Promise<void> => {
       return;
     }
 
+    const globalSources = resolveGlobalSourceContexts(editableSources, false);
+    const budgetStatus = measureEffectiveBudget(
+      ruleset,
+      rulesetDir,
+      editableSources,
+      globalSources
+    );
+    revalidateAndEnforceBeforePush(budgetStatus);
+
     const preparedBranches = prepareAllSourcesBeforePush(ruleset.sources);
     const finalSources = resolveEditableSources(rulesetDir, ruleset.sources, "read-only", true);
+    const finalGlobalSources = resolveGlobalSourceContexts(finalSources, false);
     const sourceStateBeforeMeasurement = captureEditableSourceState(finalSources);
-    const finalBudget = measureEffectiveBudget(ruleset, rulesetDir, finalSources);
+    const finalBudget = measureEffectiveBudget(
+      ruleset,
+      rulesetDir,
+      finalSources,
+      finalGlobalSources
+    );
     revalidateAndEnforceBeforePush(finalBudget);
     assertPreparedWorkspacesClean(finalSources);
     if (sourceStateBeforeMeasurement !== captureEditableSourceState(finalSources)) {
@@ -1938,7 +2014,9 @@ const main = async (): Promise<void> => {
 
     const output = composeRuleset(rulesetPath, rootDir, {
       refresh: true,
-      dryRun: args.dryRun
+      dryRun: args.dryRun,
+      sourceContexts: finalSources,
+      globalSourceContexts: finalGlobalSources
     });
     if (args.json) {
       process.stdout.write(

@@ -54,6 +54,8 @@ Compose always writes each source's `rules/global` to these user-global instruct
 
 Repository-local `AGENTS.md` contains the tool rules plus only the repository-facing rules selected by the profile. Global rules are not embedded into each repository output.
 
+When a local source points to its Git repository's own `rules` directory (or repository root) and its `origin` is a GitHub repository, user-global rules resolve from that repository's current remote default branch HEAD. The local checkout still supplies `agent-profiles.json` and repository-domain rules. Remote resolution errors stop composition before outputs are written. Explicit `github:owner/repo@ref` sources and local sources without a GitHub origin keep their configured behavior.
+
 Each composed rule section is prefixed with the source file path that produced it.
 
 When compose changes files, the CLI prints diffs for both repository outputs and global outputs. This works even when the project is not under git. `--quiet` suppresses this output. With `--json`, the stable machine-readable `changes` array contains one per-output change, including its status and updated-file patch, so consumers never need to parse human-readable stdout.
@@ -116,7 +118,11 @@ compose-agentsmd check-budget --root path/to/project --json
 
 `check-budget` counts current local source files or canonical GitHub workspaces, including uncommitted edits. For GitHub sources it validates the configured canonical branch/ref without fetching, then reads the editable workspace. It does not clone, fetch, push, generate output files, or fall back to a stale cache. A missing, detached, non-canonical, or incompatible workspace is an error. The JSON budget labels both exact counts: `actualTokens` uses the real source provenance, `canonicalTokens` renders the same bytes as a local absolute source from a stable temporary project root, and `totalTokens` is their maximum.
 
-Before any GitHub push or generated output, `apply-rules` validates and synchronizes every configured source, then measures all final editable source snapshots together and refuses a hard-limit overrun or any source/configuration error. No source sync or content mutation occurs between that final measurement and the first push. `apply-rules --dry-run` reports the would-be output and budget without cloning, fetching, checking out, merging, pushing, changing branches, or writing repository or user-global files. It requires all GitHub workspaces to already exist and be readable. Editing source files never commits them automatically.
+`check` verifies repository outputs from the configured source snapshots without resolving GitHub origins for user-global output.
+
+Before any GitHub push or generated output, `apply-rules` validates and synchronizes every configured source, then measures all final editable source snapshots and authoritative global sources together and refuses a hard-limit overrun or any source/configuration error. No source sync or content mutation occurs between that final measurement and the first push. `apply-rules --dry-run` reports a prospective editable-workspace preview without cloning, fetching, checking out, merging, pushing, changing branches, or writing repository or user-global files. For a local source backed by a GitHub origin, that preview uses its local `rules/global` files; actual apply and ordinary compose use remote default HEAD. It requires all configured GitHub workspaces to already exist and be readable. Editing source files never commits them automatically.
+
+This source-selection correction changes generated global content for GitHub-backed local sources without changing the CLI or ruleset schema. It is a behavior fix for the existing major-version line; normal release preparation must still bump package metadata and the changelog before publishing.
 
 In this repository, `AGENTS.md` and `CLAUDE.md` are canonical compose-generated outputs. Refresh them with `npm run compose -- --refresh`; never discard their generated diffs. The pre-commit hook only stages refreshed `AGENTS.md` and `CLAUDE.md` files. The pre-push hook checks generated output freshness and blocks pushes when outputs are stale. Run `npm run verify` explicitly as the final verification before committing; CI runs the same full verification.
 
