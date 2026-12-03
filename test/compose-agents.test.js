@@ -2003,6 +2003,69 @@ it.each(["invalid gitfile", "malformed config", "malformed GitHub origin"])(
     })
 );
 
+it("nested invalid .git directory fails closed without changing global outputs", () =>
+  withTempRoot((tempRoot) => {
+    const home = path.join(tempRoot, "home");
+    const parentRoot = path.join(tempRoot, "parent-repository");
+    const sourceRoot = path.join(parentRoot, "nested-source");
+    const projectRoot = path.join(tempRoot, "project");
+    const gitConfig = path.join(home, "gitconfig");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(projectRoot, { recursive: true });
+    writeFile(gitConfig, "");
+    runGit(["init", "-b", "main", parentRoot], {
+      env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+    });
+    runGit(["config", "remote.origin.url", "https://github.com/test-owner/parent.git"], {
+      cwd: parentRoot,
+      env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+    });
+    writeBaseSource(sourceRoot, { global: "# Stale nested rules\nmust not be applied" });
+    fs.mkdirSync(path.join(sourceRoot, ".git"), { recursive: true });
+    writeFile(
+      path.join(projectRoot, "agent-ruleset.json"),
+      JSON.stringify(
+        { sources: [relSource(projectRoot, sourceRoot)], profile: BASE_PROFILE },
+        null,
+        2
+      )
+    );
+
+    const resolvedRoot = runGit(["-C", sourceRoot, "rev-parse", "--show-toplevel"], {
+      env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+    });
+    expect(path.resolve(resolvedRoot)).toBe(path.resolve(parentRoot));
+
+    const globalPaths = [
+      path.join(home, ".codex", "AGENTS.md"),
+      path.join(home, ".config", "opencode", "AGENTS.md"),
+      path.join(home, ".claude", "CLAUDE.md"),
+      path.join(home, ".gemini", "GEMINI.md"),
+      path.join(home, ".copilot", "copilot-instructions.md")
+    ];
+    const previousGlobals = globalPaths.map((globalPath, index) => {
+      const content = Buffer.from(`parent global ${index}\n`, "utf8");
+      fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+      fs.writeFileSync(globalPath, content);
+      return content;
+    });
+
+    const result = runCliStatus(["--json", "--root", projectRoot], {
+      cwd: repoRoot,
+      env: {
+        ...createCliEnv(home),
+        GIT_CONFIG_GLOBAL: gitConfig,
+        GIT_CONFIG_NOSYSTEM: "true"
+      }
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/does not match source root/u);
+    for (const [index, globalPath] of globalPaths.entries()) {
+      expect(fs.readFileSync(globalPath)).toEqual(previousGlobals[index]);
+    }
+    expect(fs.existsSync(path.join(projectRoot, "AGENTS.md"))).toBe(false);
+  }));
+
 it.each(["github:test-owner/test-repo", "github:test-owner/test-repo@latest"])(
   "compose resolves %s from remote HEAD rather than its semver tag",
   (source) =>

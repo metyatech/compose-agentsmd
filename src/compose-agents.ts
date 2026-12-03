@@ -1080,7 +1080,7 @@ const getLocalGithubOrigin = (context: SourceContext): string | null => {
 
   const topLevel = execGit(["rev-parse", "--show-toplevel"], context.sourceRoot);
   if (fs.realpathSync(topLevel) !== fs.realpathSync(context.sourceRoot)) {
-    return null;
+    throw new Error("Git top-level does not match source root for local rules source");
   }
 
   let origin: string;
