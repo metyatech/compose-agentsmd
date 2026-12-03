@@ -1017,33 +1017,82 @@ const resolveSourceContexts = (
   });
 
 const parseGithubOrigin = (remoteUrl: string): string | null => {
-  const match = remoteUrl.match(
-    /^(?:(?:https?:\/\/|ssh:\/\/)(?:[^@/]+@)?|(?:[^@/]+@))github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?\/?$/iu
-  );
-  if (!match?.[1] || !match[2]) {
-    return null;
+  const trimmed = remoteUrl.trim();
+  const scpMatch = trimmed.match(/^(?:[^@/:]+@)?github\.com:(.+)$/iu);
+  let pathname: string;
+
+  if (scpMatch?.[1]) {
+    pathname = scpMatch[1];
+  } else {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      if (/(?:^|@|\/\/)github\.com(?=[:/?#]|$)/iu.test(trimmed)) {
+        throw new Error("Unable to parse GitHub origin URL for local rules source");
+      }
+      return null;
+    }
+    if (parsed.hostname.toLowerCase() !== "github.com") {
+      return null;
+    }
+    pathname = parsed.pathname;
   }
-  return `github:${match[1]}/${match[2]}`;
+
+  const segments = pathname.replace(/^\//u, "").replace(/\/$/u, "").split("/");
+  if (segments.length !== 2 || !segments[0] || !segments[1]) {
+    throw new Error("Invalid GitHub origin URL for local rules source");
+  }
+  const repo = segments[1].replace(/\.git$/iu, "");
+  if (!repo) {
+    throw new Error("Invalid GitHub origin URL for local rules source");
+  }
+  return `github:${segments[0]}/${repo}`;
+};
+
+const isMissingGitConfigKey = (error: unknown): boolean => {
+  if (error === null || typeof error !== "object" || !("status" in error)) {
+    return false;
+  }
+  const gitError = error as { status?: unknown; stderr?: Buffer | string };
+  if (gitError.status !== 1) {
+    return false;
+  }
+  const stderr = Buffer.isBuffer(gitError.stderr)
+    ? gitError.stderr.toString("utf8")
+    : (gitError.stderr ?? "");
+  return stderr === "";
 };
 
 const getLocalGithubOrigin = (context: SourceContext): string | null => {
   if (context.source.startsWith("github:")) {
     return null;
   }
-  if (!fs.existsSync(path.join(context.sourceRoot, ".git"))) {
+
+  try {
+    fs.lstatSync(path.join(context.sourceRoot, ".git"));
+  } catch (error) {
+    if (error !== null && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+
+  const topLevel = execGit(["rev-parse", "--show-toplevel"], context.sourceRoot);
+  if (fs.realpathSync(topLevel) !== fs.realpathSync(context.sourceRoot)) {
     return null;
   }
 
+  let origin: string;
   try {
-    const topLevel = execGit(["rev-parse", "--show-toplevel"], context.sourceRoot);
-    if (fs.realpathSync(topLevel) !== fs.realpathSync(context.sourceRoot)) {
+    origin = execGit(["config", "--get", "remote.origin.url"], context.sourceRoot);
+  } catch (error) {
+    if (isMissingGitConfigKey(error)) {
       return null;
     }
-    const origin = execGit(["config", "--get", "remote.origin.url"], context.sourceRoot);
-    return parseGithubOrigin(origin);
-  } catch {
-    return null;
+    throw error;
   }
+  return parseGithubOrigin(origin);
 };
 
 const resolveGlobalSourceContexts = (

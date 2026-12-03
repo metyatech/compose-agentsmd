@@ -1767,12 +1767,25 @@ itGitWorkspace(
         cwd: fixture.workspaceRoot,
         env: fixture.env
       });
+      const localSourceRoot = path.join(tempRoot, "linked-source");
+      runGit(["worktree", "add", "--detach", localSourceRoot, "HEAD"], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      expect(fs.lstatSync(path.join(localSourceRoot, ".git")).isFile()).toBe(true);
+      expect(runGit(["rev-parse", "HEAD"], { cwd: localSourceRoot, env: fixture.env })).not.toBe(
+        getRemoteBranchSha(fixture)
+      );
       writeFile(
-        path.join(fixture.workspaceRoot, "agent-profiles.json"),
+        path.join(localSourceRoot, "rules", "global", "only.md"),
+        "# Only\nuncommitted linked-worktree edit"
+      );
+      writeFile(
+        path.join(localSourceRoot, "agent-profiles.json"),
         JSON.stringify({ profiles: { base: { domains: ["local"] } } })
       );
       writeFile(
-        path.join(fixture.workspaceRoot, "rules", "domains", "local", "only.md"),
+        path.join(localSourceRoot, "rules", "domains", "local", "only.md"),
         "# Local profile\nconfigured checkout"
       );
 
@@ -1791,7 +1804,7 @@ itGitWorkspace(
       writeFile(
         path.join(fixture.projectRoot, "agent-ruleset.json"),
         JSON.stringify(
-          { sources: [relSource(fixture.projectRoot, fixture.workspaceRoot)], profile: "base" },
+          { sources: [relSource(fixture.projectRoot, localSourceRoot)], profile: "base" },
           null,
           2
         )
@@ -1879,6 +1892,114 @@ itGitWorkspace(
       for (const [outputPath, expected] of Object.entries(protectedOutputs)) {
         expect(fs.readFileSync(outputPath, "utf8")).toBe(expected);
       }
+    })
+);
+
+it.each(["no origin", "non-GitHub origin"])(
+  "local Git repository with %s keeps local global rules",
+  (originKind) =>
+    withTempRoot((tempRoot) => {
+      const home = path.join(tempRoot, "home");
+      const projectRoot = path.join(tempRoot, "project");
+      const sourceRoot = path.join(tempRoot, "local-source");
+      const gitConfig = path.join(home, "gitconfig");
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(projectRoot, { recursive: true });
+      writeFile(gitConfig, "");
+      writeBaseSource(sourceRoot, { global: "# Local only\nno origin" });
+      runGit(["init", "-b", "main", sourceRoot], {
+        env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+      });
+      if (originKind === "non-GitHub origin") {
+        runGit(["remote", "add", "origin", "https://example.com/owner/repo.git"], {
+          cwd: sourceRoot,
+          env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+        });
+      }
+      writeFile(
+        path.join(projectRoot, "agent-ruleset.json"),
+        JSON.stringify(
+          { sources: [relSource(projectRoot, sourceRoot)], profile: BASE_PROFILE },
+          null,
+          2
+        )
+      );
+
+      const result = runCliStatus(["--json", "--root", projectRoot], {
+        cwd: repoRoot,
+        env: {
+          ...createCliEnv(home),
+          GIT_CONFIG_GLOBAL: gitConfig,
+          GIT_CONFIG_NOSYSTEM: "true"
+        }
+      });
+      expect(result.status).toBe(0);
+      const generated = fs.readFileSync(path.join(home, ".codex", "AGENTS.md"), "utf8");
+      expect(generated).toContain("# Local only\nno origin");
+    })
+);
+
+it.each(["invalid gitfile", "malformed config", "malformed GitHub origin"])(
+  "local source with %s fails without changing existing global outputs",
+  (corruption) =>
+    withTempRoot((tempRoot) => {
+      const home = path.join(tempRoot, "home");
+      const projectRoot = path.join(tempRoot, "project");
+      const sourceRoot = path.join(tempRoot, "local-source");
+      const gitConfig = path.join(home, "gitconfig");
+      fs.mkdirSync(home, { recursive: true });
+      fs.mkdirSync(projectRoot, { recursive: true });
+      writeFile(gitConfig, "");
+      writeBaseSource(sourceRoot, { global: "# Stale\nmust not be applied" });
+      if (corruption === "invalid gitfile") {
+        writeFile(path.join(sourceRoot, ".git"), "not a valid gitdir file\n");
+      } else {
+        runGit(["init", "-b", "main", sourceRoot], {
+          env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+        });
+        if (corruption === "malformed config") {
+          writeFile(path.join(sourceRoot, ".git", "config"), "not a valid git config\n");
+        } else {
+          runGit(["remote", "add", "origin", "https://github.com/test-owner"], {
+            cwd: sourceRoot,
+            env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+          });
+        }
+      }
+      writeFile(
+        path.join(projectRoot, "agent-ruleset.json"),
+        JSON.stringify(
+          { sources: [relSource(projectRoot, sourceRoot)], profile: BASE_PROFILE },
+          null,
+          2
+        )
+      );
+      const globalPaths = [
+        path.join(home, ".codex", "AGENTS.md"),
+        path.join(home, ".config", "opencode", "AGENTS.md"),
+        path.join(home, ".claude", "CLAUDE.md"),
+        path.join(home, ".gemini", "GEMINI.md"),
+        path.join(home, ".copilot", "copilot-instructions.md")
+      ];
+      const previousGlobals = globalPaths.map((globalPath, index) => {
+        const content = `preserved global ${index}\n`;
+        writeFile(globalPath, content);
+        return content;
+      });
+
+      const result = runCliStatus(["--json", "--root", projectRoot], {
+        cwd: repoRoot,
+        env: {
+          ...createCliEnv(home),
+          GIT_CONFIG_GLOBAL: gitConfig,
+          GIT_CONFIG_NOSYSTEM: "true"
+        }
+      });
+      expect(result.status).toBe(1);
+      for (const [index, globalPath] of globalPaths.entries()) {
+        expect(fs.readFileSync(globalPath, "utf8")).toBe(previousGlobals[index]);
+      }
+      expect(fs.existsSync(path.join(projectRoot, "AGENTS.md"))).toBe(false);
     })
 );
 
