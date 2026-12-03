@@ -1939,68 +1939,84 @@ it.each(["no origin", "non-GitHub origin"])(
     })
 );
 
-it.each(["invalid gitfile", "malformed config", "malformed GitHub origin"])(
-  "local source with %s fails without changing existing global outputs",
-  (corruption) =>
-    withTempRoot((tempRoot) => {
-      const home = path.join(tempRoot, "home");
-      const projectRoot = path.join(tempRoot, "project");
-      const sourceRoot = path.join(tempRoot, "local-source");
-      const gitConfig = path.join(home, "gitconfig");
-      fs.mkdirSync(home, { recursive: true });
-      fs.mkdirSync(projectRoot, { recursive: true });
-      writeFile(gitConfig, "");
-      writeBaseSource(sourceRoot, { global: "# Stale\nmust not be applied" });
-      if (corruption === "invalid gitfile") {
-        writeFile(path.join(sourceRoot, ".git"), "not a valid gitdir file\n");
+it.each([
+  "invalid gitfile",
+  "malformed config",
+  "malformed GitHub origin",
+  "empty origin",
+  "malformed absolute origin"
+])("local source with %s fails without changing existing global outputs", (corruption) =>
+  withTempRoot((tempRoot) => {
+    const home = path.join(tempRoot, "home");
+    const projectRoot = path.join(tempRoot, "project");
+    const sourceRoot = path.join(tempRoot, "local-source");
+    const gitConfig = path.join(home, "gitconfig");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(projectRoot, { recursive: true });
+    writeFile(gitConfig, "");
+    writeBaseSource(sourceRoot, { global: "# Stale\nmust not be applied" });
+    if (corruption === "invalid gitfile") {
+      writeFile(path.join(sourceRoot, ".git"), "not a valid gitdir file\n");
+    } else {
+      runGit(["init", "-b", "main", sourceRoot], {
+        env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
+      });
+      if (corruption === "malformed config") {
+        writeFile(path.join(sourceRoot, ".git", "config"), "not a valid git config\n");
       } else {
-        runGit(["init", "-b", "main", sourceRoot], {
+        const origin =
+          corruption === "malformed GitHub origin"
+            ? "https://github.com/test-owner"
+            : corruption === "empty origin"
+              ? ""
+              : "https://";
+        runGit(["config", "remote.origin.url", origin], {
+          cwd: sourceRoot,
           env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
         });
-        if (corruption === "malformed config") {
-          writeFile(path.join(sourceRoot, ".git", "config"), "not a valid git config\n");
-        } else {
-          runGit(["remote", "add", "origin", "https://github.com/test-owner"], {
-            cwd: sourceRoot,
-            env: { GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "true" }
-          });
-        }
       }
-      writeFile(
-        path.join(projectRoot, "agent-ruleset.json"),
-        JSON.stringify(
-          { sources: [relSource(projectRoot, sourceRoot)], profile: BASE_PROFILE },
-          null,
-          2
-        )
-      );
-      const globalPaths = [
-        path.join(home, ".codex", "AGENTS.md"),
-        path.join(home, ".config", "opencode", "AGENTS.md"),
-        path.join(home, ".claude", "CLAUDE.md"),
-        path.join(home, ".gemini", "GEMINI.md"),
-        path.join(home, ".copilot", "copilot-instructions.md")
-      ];
-      const previousGlobals = globalPaths.map((globalPath, index) => {
-        const content = `preserved global ${index}\n`;
-        writeFile(globalPath, content);
-        return content;
-      });
+    }
+    writeFile(
+      path.join(projectRoot, "agent-ruleset.json"),
+      JSON.stringify(
+        { sources: [relSource(projectRoot, sourceRoot)], profile: BASE_PROFILE },
+        null,
+        2
+      )
+    );
+    const globalPaths = [
+      path.join(home, ".codex", "AGENTS.md"),
+      path.join(home, ".config", "opencode", "AGENTS.md"),
+      path.join(home, ".claude", "CLAUDE.md"),
+      path.join(home, ".gemini", "GEMINI.md"),
+      path.join(home, ".copilot", "copilot-instructions.md")
+    ];
+    const previousGlobals = globalPaths.map((globalPath, index) => {
+      const content = Buffer.from(`preserved global ${index}\n`, "utf8");
+      fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+      fs.writeFileSync(globalPath, content);
+      return content;
+    });
 
-      const result = runCliStatus(["--json", "--root", projectRoot], {
-        cwd: repoRoot,
-        env: {
-          ...createCliEnv(home),
-          GIT_CONFIG_GLOBAL: gitConfig,
-          GIT_CONFIG_NOSYSTEM: "true"
-        }
-      });
-      expect(result.status).toBe(1);
-      for (const [index, globalPath] of globalPaths.entries()) {
-        expect(fs.readFileSync(globalPath, "utf8")).toBe(previousGlobals[index]);
+    const result = runCliStatus(["--json", "--root", projectRoot], {
+      cwd: repoRoot,
+      env: {
+        ...createCliEnv(home),
+        GIT_CONFIG_GLOBAL: gitConfig,
+        GIT_CONFIG_NOSYSTEM: "true"
       }
-      expect(fs.existsSync(path.join(projectRoot, "AGENTS.md"))).toBe(false);
-    })
+    });
+    expect(result.status).toBe(1);
+    if (corruption === "empty origin") {
+      expect(result.stderr).toMatch(/Git origin URL is empty/u);
+    } else if (corruption === "malformed absolute origin") {
+      expect(result.stderr).toMatch(/Unable to parse absolute Git origin URL/u);
+    }
+    for (const [index, globalPath] of globalPaths.entries()) {
+      expect(fs.readFileSync(globalPath)).toEqual(previousGlobals[index]);
+    }
+    expect(fs.existsSync(path.join(projectRoot, "AGENTS.md"))).toBe(false);
+  })
 );
 
 it("nested invalid .git directory fails closed without changing global outputs", () =>

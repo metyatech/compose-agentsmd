@@ -1018,6 +1018,9 @@ const resolveSourceContexts = (
 
 const parseGithubOrigin = (remoteUrl: string): string | null => {
   const trimmed = remoteUrl.trim();
+  if (!trimmed) {
+    throw new Error("Git origin URL is empty for local rules source");
+  }
   const scpMatch = trimmed.match(/^(?:[^@/:]+@)?github\.com:(.+)$/iu);
   let pathname: string;
 
@@ -1030,6 +1033,9 @@ const parseGithubOrigin = (remoteUrl: string): string | null => {
     } catch {
       if (/(?:^|@|\/\/)github\.com(?=[:/?#]|$)/iu.test(trimmed)) {
         throw new Error("Unable to parse GitHub origin URL for local rules source");
+      }
+      if (/^[a-z][a-z0-9+.-]*:\/\//iu.test(trimmed)) {
+        throw new Error("Unable to parse absolute Git origin URL for local rules source");
       }
       return null;
     }
