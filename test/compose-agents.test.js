@@ -26,6 +26,9 @@ it("release publish verifies matching metadata and exact npm version before and 
   expect(workflow).toMatch(/on:\s*\n\s+release:\s*\n\s+types:\s*\[published\]/u);
   expect(workflow).toContain("GITHUB_REF_NAME");
   expect(workflow).toContain("v${version}");
+  expect(workflow).toMatch(
+    /uses: actions\/setup-node@v7\s*\n\s+with:\s*\n\s+node-version: "24"\s*\n\s+cache: npm\s*\n\s+cache-dependency-path: package-lock\.json/u
+  );
   expect(workflow).toContain("package-lock.json");
   expect(workflow).toContain("CHANGELOG.md");
   expect(workflow).toContain('npm view "compose-agentsmd@${version}" version');
@@ -650,7 +653,22 @@ it("verify includes generated repository output freshness", () => {
   expect(packageJson.scripts["check:generated"]).toMatch(
     /compose-agents\.js check --refresh --quiet/u
   );
-  expect(packageJson.scripts.verify).toContain("npm run check:generated");
+  expect(packageJson.scripts.verify).toContain(
+    "node dist/compose-agents.js check --refresh --quiet"
+  );
+});
+
+it("verify keeps each full gate in fail-fast order with a single build", () => {
+  expect(packageJson.scripts.verify).toBe(
+    "eslint . && npm run format:check && npm test && node dist/compose-agents.js check --refresh --quiet"
+  );
+  expect(packageJson.scripts.test).toBe("npm run build && vitest run");
+  expect(packageJson.scripts.lint).toBe("eslint . && tsc -p tsconfig.json --noEmit");
+  expect(packageJson.scripts["check:generated"]).toBe(
+    "npm run build && node dist/compose-agents.js check --refresh --quiet"
+  );
+  expect(packageJson.scripts.prepack).toBe("npm run build");
+  expect(packageJson.scripts.compose).toBe("npm run build && node dist/compose-agents.js");
 });
 
 it("prints version with --version and -V", () => {
@@ -2979,7 +2997,7 @@ it("check exits 0 when repository outputs are current", () =>
     expect(stdout).toMatch(/Repository outputs are up to date/u);
   }));
 
-it("check treats CRLF repository outputs as fresh without changing their bytes", () =>
+it("check treats LF and CRLF repository outputs as fresh without changing their bytes", () =>
   withTempRoot((tempRoot) => {
     const cliEnv = createCliEnv(path.join(tempRoot, "home"));
     const projectRoot = path.join(tempRoot, "project");
@@ -2997,24 +3015,32 @@ it("check treats CRLF repository outputs as fresh without changing their bytes",
 
     runCli(["--root", projectRoot], { cwd: repoRoot, env: cliEnv });
     const outputPaths = DEFAULT_REPOSITORY_OUTPUTS.map((target) => path.join(projectRoot, target));
-    for (const outputPath of outputPaths) {
-      const lfContent = fs.readFileSync(outputPath, "utf8");
-      expect(lfContent).toContain("\n");
-      expect(lfContent).not.toContain("\r\n");
-      fs.writeFileSync(outputPath, lfContent.replace(/\r\n|\n|\r/gu, "\r\n"), "utf8");
+    const generatedContents = outputPaths.map((outputPath) => fs.readFileSync(outputPath, "utf8"));
+    for (const generatedContent of generatedContents) {
+      expect(generatedContent.length).toBeGreaterThan(0);
+      expect(generatedContent).toMatch(/[\r\n]/u);
     }
-    const bytesBefore = outputPaths.map((outputPath) => fs.readFileSync(outputPath));
 
-    const { status, stdout, stderr } = runCliStatus(["check", "--root", projectRoot], {
-      cwd: repoRoot,
-      env: cliEnv
-    });
+    for (const lineEnding of ["\n", "\r\n"]) {
+      for (const [index, outputPath] of outputPaths.entries()) {
+        const convertedContent = generatedContents[index].replace(/\r\n|\n|\r/gu, lineEnding);
+        expect(convertedContent).toContain(lineEnding);
+        expect(convertedContent.replaceAll(lineEnding, "")).not.toMatch(/[\r\n]/u);
+        fs.writeFileSync(outputPath, convertedContent, "utf8");
+      }
+      const bytesBefore = outputPaths.map((outputPath) => fs.readFileSync(outputPath));
 
-    expect(status).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toMatch(/Repository outputs are up to date/u);
-    for (const [index, outputPath] of outputPaths.entries()) {
-      expect(fs.readFileSync(outputPath)).toEqual(bytesBefore[index]);
+      const { status, stdout, stderr } = runCliStatus(["check", "--root", projectRoot], {
+        cwd: repoRoot,
+        env: cliEnv
+      });
+
+      expect(status).toBe(0);
+      expect(stderr).toBe("");
+      expect(stdout).toMatch(/Repository outputs are up to date/u);
+      for (const [index, outputPath] of outputPaths.entries()) {
+        expect(fs.readFileSync(outputPath)).toEqual(bytesBefore[index]);
+      }
     }
   }));
 

@@ -249,10 +249,10 @@ Remote sources are cached under `~/.agentsmd/cache/<owner>/<repo>/<ref>/`. Use `
 
 ```sh
 npm install
-npm run lint
-npm run build
-npm test
+npm run verify
 ```
+
+The full verification command runs ESLint, formatting checks, the test suite, and generated-output freshness checks with a single TypeScript build.
 
 ## Overview
 

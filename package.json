@@ -1,6 +1,6 @@
 {
   "name": "compose-agentsmd",
-  "version": "8.1.0",
+  "version": "8.1.1",
   "description": "CLI tools for composing repository-local and user-global agent instruction files from modular rule sets",
   "license": "MIT",
   "repository": {
@@ -41,7 +41,7 @@
     "prepack": "npm run build",
     "test": "npm run build && vitest run",
     "check:generated": "npm run build && node dist/compose-agents.js check --refresh --quiet",
-    "verify": "npm run lint && npm run format:check && npm test && npm run check:generated",
+    "verify": "eslint . && npm run format:check && npm test && node dist/compose-agents.js check --refresh --quiet",
     "compose": "npm run build && node dist/compose-agents.js"
   },
   "engines": {

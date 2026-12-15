@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.1.1 - 2026-12-15
+
+- Run the full verification gate with one TypeScript build while retaining lint, formatting, test, and generated-output checks.
+- Respect checkout line endings in Prettier so formatting checks pass in Windows CRLF worktrees.
+- Cache npm dependencies in the publish workflow while keeping clean installs and package verification.
+
 ## 8.1.0 - 2026-12-15
 
 - Added read-only generated-rules manifest validation to `apply-rules` before
