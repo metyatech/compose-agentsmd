@@ -10,6 +10,7 @@ import { Ajv, type ErrorObject } from "ajv";
 import { createTwoFilesPatch } from "diff";
 import { countTokens } from "gpt-tokenizer";
 import { prepareGitFallbackDestination } from "./git-fallback.js";
+import { isDoorstopProducer, validateGeneratedRules } from "./generated-rules.js";
 import { resolveProfileSelections } from "./profiles.js";
 
 const DEFAULT_RULESET_NAME = "agent-ruleset.json";
@@ -878,7 +879,29 @@ const pushPreparedSources = (sources: string[], preparedBranches: Map<string, st
   }
 };
 
-const captureEditableSourceState = (sources: EditableSourceSnapshot[]): string => {
+const uniqueSourceContexts = (sources: SourceContext[]): SourceContext[] => {
+  const unique = new Map<string, SourceContext>();
+  for (const source of sources) {
+    unique.set(path.resolve(source.sourceRoot), source);
+  }
+  return [...unique.values()];
+};
+
+const validateGeneratedRuleSources = (sources: SourceContext[]) =>
+  uniqueSourceContexts(sources).map((source) => validateGeneratedRules(source.sourceRoot));
+
+const getAdditionalGlobalSources = (
+  editableSources: SourceContext[],
+  globalSources: SourceContext[]
+): SourceContext[] => {
+  const editableRoots = new Set(editableSources.map((source) => path.resolve(source.sourceRoot)));
+  return globalSources.filter((source) => !editableRoots.has(path.resolve(source.sourceRoot)));
+};
+
+const captureEditableSourceState = (
+  sources: EditableSourceSnapshot[],
+  generatedRules: ReturnType<typeof validateGeneratedRuleSources>
+): string => {
   const state: Array<{ path: string; hash: string }> = [];
   for (const source of sources) {
     const paths = [path.join(source.sourceRoot, "agent-profiles.json")];
@@ -897,7 +920,7 @@ const captureEditableSourceState = (sources: EditableSourceSnapshot[]): string =
       });
     }
   }
-  return JSON.stringify(state);
+  return JSON.stringify({ files: state, generatedRules });
 };
 
 const assertPreparedWorkspacesClean = (sources: EditableSourceSnapshot[]): void => {
@@ -1916,19 +1939,43 @@ const printEditRulesGuidance = (
     return;
   }
   const lines: string[] = [];
+  const doorstopRoots = new Set(
+    sources
+      .filter((source) => isDoorstopProducer(source.sourceRoot))
+      .map((source) => path.resolve(source.sourceRoot))
+  );
   for (const source of sources) {
-    lines.push(`Operational target: edit rule files in ${source.sourceRoot}`);
+    lines.push(
+      doorstopRoots.has(path.resolve(source.sourceRoot))
+        ? `Operational target: canonical Doorstop requirement YAMLs in ${source.sourceRoot}`
+        : `Operational target: canonical rule files in ${source.sourceRoot}`
+    );
     lines.push(`Rules workspace: ${source.sourceRoot}`);
     lines.push(`Rules directory: ${source.rulesRoot}`);
+    if (doorstopRoots.has(path.resolve(source.sourceRoot))) {
+      lines.push(
+        `- Read ${path.join(source.sourceRoot, "README.md")} for the Doorstop authoring workflow.`
+      );
+      lines.push(
+        "- Edit canonical requirement YAML inputs, then generate the rule and rationale views plus generated-rules.sha256; do not edit generated Markdown or the manifest directly."
+      );
+      lines.push(
+        "- Run the source README verifier and commit the inputs, generated views, and manifest before apply-rules."
+      );
+    }
   }
 
   lines.push("Next steps:");
-  lines.push("- Edit rule files under the listed rules directories.");
+  if (sources.some((source) => !doorstopRoots.has(path.resolve(source.sourceRoot)))) {
+    lines.push("- For ordinary sources, edit their canonical rule files in the listed workspaces.");
+    lines.push(
+      "- Commit source changes before apply-rules; apply-rules pushes GitHub workspaces as needed."
+    );
+  }
   lines.push(
     "- Do not create task branches in GitHub rules workspaces; edit the canonical branch directly."
   );
   lines.push("- For an explicit GitHub ref, keep editing the configured ref.");
-  lines.push("- If a source is GitHub, commit and push the workspace changes before apply-rules.");
   lines.push(
     "- Run compose-agentsmd apply-rules from your project root to apply updates and regenerate instruction files."
   );
@@ -2006,6 +2053,7 @@ const main = async (): Promise<void> => {
     const ruleset = readProjectRuleset(rulesetPath);
     const rulesetDir = path.dirname(rulesetPath);
     const editableSources = resolveEditableSources(rulesetDir, ruleset.sources, "read-only");
+    validateGeneratedRuleSources(editableSources);
 
     if (args.dryRun) {
       const budgetStatus = measureEffectiveBudget(ruleset, rulesetDir, editableSources);
@@ -2040,6 +2088,7 @@ const main = async (): Promise<void> => {
     }
 
     const globalSources = resolveGlobalSourceContexts(editableSources, false);
+    validateGeneratedRuleSources(getAdditionalGlobalSources(editableSources, globalSources));
     const budgetStatus = measureEffectiveBudget(
       ruleset,
       rulesetDir,
@@ -2051,7 +2100,14 @@ const main = async (): Promise<void> => {
     const preparedBranches = prepareAllSourcesBeforePush(ruleset.sources);
     const finalSources = resolveEditableSources(rulesetDir, ruleset.sources, "read-only", true);
     const finalGlobalSources = resolveGlobalSourceContexts(finalSources, false);
-    const sourceStateBeforeMeasurement = captureEditableSourceState(finalSources);
+    const finalGeneratedRules = validateGeneratedRuleSources([
+      ...finalSources,
+      ...finalGlobalSources
+    ]);
+    const sourceStateBeforeMeasurement = captureEditableSourceState(
+      finalSources,
+      finalGeneratedRules
+    );
     const finalBudget = measureEffectiveBudget(
       ruleset,
       rulesetDir,
@@ -2060,9 +2116,16 @@ const main = async (): Promise<void> => {
     );
     revalidateAndEnforceBeforePush(finalBudget);
     assertPreparedWorkspacesClean(finalSources);
-    if (sourceStateBeforeMeasurement !== captureEditableSourceState(finalSources)) {
+    const generatedRulesAfterMeasurement = validateGeneratedRuleSources([
+      ...finalSources,
+      ...finalGlobalSources
+    ]);
+    if (
+      sourceStateBeforeMeasurement !==
+      captureEditableSourceState(finalSources, generatedRulesAfterMeasurement)
+    ) {
       throw new Error(
-        "Editable source changed during final budget preflight; no workspaces were pushed."
+        "Editable source or generated-rules manifest changed during final budget preflight; no workspaces were pushed."
       );
     }
     pushPreparedSources(ruleset.sources, preparedBranches);

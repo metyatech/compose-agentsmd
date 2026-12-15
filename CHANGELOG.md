@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.1.0 - 2026-12-15
+
+- Added read-only generated-rules manifest validation to `apply-rules` before
+  budget/preparation and after source synchronization, blocking stale or unsafe
+  generated views before any push or instruction output write.
+- Added Doorstop source guidance to `edit-rules` and documented the manifest
+  contract, source CI boundary, and recovery steps.
+
 ## 8.0.1 - 2026-12-03
 
 - Fixed user-global composition from a local source that is the root of a GitHub-origin repository: global rules now use the remote default branch HEAD while repository profile and domain rules continue to use the local snapshot. Remote resolution failures leave existing outputs untouched. `apply-rules --dry-run` remains an editable-workspace preview for this source shape.

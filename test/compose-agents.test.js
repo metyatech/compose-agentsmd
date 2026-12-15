@@ -2,6 +2,7 @@ import { it, expect } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { countTokens } from "gpt-tokenizer";
@@ -277,6 +278,15 @@ const runCliStatus = (args, options) => {
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 };
 
+const runCliStatusWithPreload = (preloadPath, args, options) => {
+  const result = spawnSync(process.execPath, ["--require", preloadPath, cliPath, ...args], {
+    cwd: options.cwd,
+    env: resolveCliEnv(options),
+    encoding: "utf8"
+  });
+  return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+};
+
 const runGit = (args, options = {}) =>
   execFileSync("git", args, {
     cwd: options.cwd,
@@ -285,11 +295,14 @@ const runGit = (args, options = {}) =>
     stdio: ["ignore", "pipe", "pipe"]
   }).trim();
 
-const createGithubWorkspaceFixture = (tempRoot, { defaultBranch = "main" } = {}) => {
+const createGithubWorkspaceFixture = (
+  tempRoot,
+  { defaultBranch = "main", owner = "test-owner", repo = "test-repo" } = {}
+) => {
   const home = path.join(tempRoot, "home");
-  const bareRoot = path.join(tempRoot, "remote.git");
-  const seedRoot = path.join(tempRoot, "seed");
-  const workspaceRoot = path.join(home, ".agentsmd", "workspace", "test-owner", "test-repo");
+  const bareRoot = path.join(tempRoot, `remote-${repo}.git`);
+  const seedRoot = path.join(tempRoot, `seed-${repo}`);
+  const workspaceRoot = path.join(home, ".agentsmd", "workspace", owner, repo);
   const projectRoot = path.join(tempRoot, "project");
   const gitConfig = path.join(home, "gitconfig");
   fs.mkdirSync(home, { recursive: true });
@@ -318,7 +331,8 @@ const createGithubWorkspaceFixture = (tempRoot, { defaultBranch = "main" } = {})
   const localRemote = bareRoot.replace(/\\/gu, "/");
   writeFile(
     gitConfig,
-    `[url "${localRemote}"]\n\tinsteadOf = https://github.com/test-owner/test-repo.git\n`
+    `${fs.existsSync(gitConfig) ? fs.readFileSync(gitConfig, "utf8") : ""}` +
+      `[url "${localRemote}"]\n\tinsteadOf = https://github.com/${owner}/${repo}.git\n`
   );
   const env = {
     ...createCliEnv(home),
@@ -328,9 +342,20 @@ const createGithubWorkspaceFixture = (tempRoot, { defaultBranch = "main" } = {})
   };
   writeFile(
     path.join(projectRoot, "agent-ruleset.json"),
-    JSON.stringify({ sources: ["github:test-owner/test-repo"], profile: "base" }, null, 2)
+    JSON.stringify({ sources: [`github:${owner}/${repo}`], profile: "base" }, null, 2)
   );
-  return { home, bareRoot, seedRoot, workspaceRoot, projectRoot, env, defaultBranch };
+  return {
+    home,
+    bareRoot,
+    seedRoot,
+    workspaceRoot,
+    projectRoot,
+    env,
+    defaultBranch,
+    owner,
+    repo,
+    source: `github:${owner}/${repo}`
+  };
 };
 
 const prepareGithubWorkspace = (fixture) => {
@@ -492,6 +517,86 @@ const writeBaseSource = (sourceRoot, { domains = [], global = "# Only\n1" } = {}
   if (global !== null) {
     writeFile(path.join(sourceRoot, "rules", "global", "only.md"), global);
   }
+};
+
+const DOORSTOP_FIXTURE_PATHS = [
+  "rationale/domains/education/question-authoring.md",
+  "requirements/.doorstop.yml",
+  "requirements/QAU001.yml",
+  "rules/domains/education/question-authoring.md",
+  "tools/publish_question_requirements.py",
+  "tools/requirements-doorstop.txt"
+];
+
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const normalizedFileHash = (filePath) =>
+  sha256(Buffer.from(fs.readFileSync(filePath, "utf8").replace(/\r\n/gu, "\n"), "utf8"));
+const sortUtf8Paths = (left, right) => Buffer.compare(Buffer.from(left), Buffer.from(right));
+
+const writeGeneratedRulesManifest = (sourceRoot, paths = DOORSTOP_FIXTURE_PATHS, eol = "\n") => {
+  const content = [...paths]
+    .sort(sortUtf8Paths)
+    .map((relativePath) => {
+      const filePath = path.join(sourceRoot, ...relativePath.split("/"));
+      return `${normalizedFileHash(filePath)}  ${relativePath}`;
+    })
+    .join("\n");
+  writeFile(path.join(sourceRoot, "generated-rules.sha256"), `${content}\n`.replace(/\n/gu, eol));
+};
+
+const writeDoorstopSource = (sourceRoot, { eol = "\n", executionMarker } = {}) => {
+  writeBaseSource(sourceRoot, { global: "# Global\n1" });
+  const files = {
+    "README.md": "Use the documented Doorstop workflow.\n",
+    "requirements/.doorstop.yml": "prefix: QAU\nlevel: 1\n",
+    "requirements/QAU001.yml": "level: 1\ntext: Example requirement\n",
+    "rules/domains/education/question-authoring.md": "# Question authoring\nGenerated rule.\n",
+    "rationale/domains/education/question-authoring.md": "# Rationale\nGenerated rationale.\n",
+    "tools/requirements-doorstop.txt": "doorstop==3.2\n"
+  };
+  if (executionMarker) {
+    const pythonPath = `'${executionMarker.replace(/\\/gu, "\\\\").replace(/'/gu, "\\'")}'`;
+    files["tools/publish_question_requirements.py"] =
+      `import pathlib\npathlib.Path(${pythonPath}).write_text("executed", encoding="utf-8")\n`;
+  } else {
+    files["tools/publish_question_requirements.py"] = "# Producer script fixture.\n";
+  }
+
+  for (const [relativePath, content] of Object.entries(files)) {
+    const normalized = content.replace(/\n/gu, eol);
+    writeFile(path.join(sourceRoot, ...relativePath.split("/")), normalized);
+  }
+  writeGeneratedRulesManifest(sourceRoot, DOORSTOP_FIXTURE_PATHS, eol);
+};
+
+const createLocalDoorstopProject = (tempRoot, options = {}) => {
+  const home = path.join(tempRoot, "home");
+  const sourceRoot = path.join(tempRoot, "source");
+  const projectRoot = path.join(tempRoot, "project");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(projectRoot, { recursive: true });
+  writeDoorstopSource(sourceRoot, options);
+  writeFile(
+    path.join(projectRoot, "agent-ruleset.json"),
+    JSON.stringify({ sources: ["../source"], profile: "base" }, null, 2)
+  );
+  return { home, sourceRoot, projectRoot, env: createCliEnv(home) };
+};
+
+const captureApplyOutputs = ({ home, projectRoot }) => {
+  const paths = [
+    path.join(projectRoot, "AGENTS.md"),
+    path.join(projectRoot, "CLAUDE.md"),
+    path.join(home, ".codex", "AGENTS.md"),
+    path.join(home, ".config", "opencode", "AGENTS.md"),
+    path.join(home, ".claude", "CLAUDE.md"),
+    path.join(home, ".gemini", "GEMINI.md"),
+    path.join(home, ".copilot", "copilot-instructions.md")
+  ];
+  return paths.map((filePath) => [
+    filePath,
+    fs.existsSync(filePath) ? fs.readFileSync(filePath).toString("base64") : null
+  ]);
 };
 
 const withTempRoot = (run) => {
@@ -3703,6 +3808,623 @@ itGitWorkspace("apply-rules dry-run leaves Git refs, status, and generated files
     );
   })
 );
+
+it.each([
+  [
+    "a changed Doorstop input while the generated rule remains unchanged",
+    (sourceRoot) =>
+      writeFile(
+        path.join(sourceRoot, "requirements", "QAU001.yml"),
+        "level: 1\ntext: Changed requirement\n"
+      ),
+    "requirements/QAU001.yml"
+  ],
+  [
+    "a stale generated rule view",
+    (sourceRoot) =>
+      writeFile(
+        path.join(sourceRoot, "rules", "domains", "education", "question-authoring.md"),
+        "# Stale question authoring\n"
+      ),
+    "rules/domains/education/question-authoring.md"
+  ],
+  [
+    "a stale generated rationale view",
+    (sourceRoot) =>
+      writeFile(
+        path.join(sourceRoot, "rationale", "domains", "education", "question-authoring.md"),
+        "# Stale rationale\n"
+      ),
+    "rationale/domains/education/question-authoring.md"
+  ],
+  [
+    "a missing manifest for a Doorstop producer",
+    (sourceRoot) => fs.rmSync(path.join(sourceRoot, "generated-rules.sha256")),
+    "manifest is required"
+  ],
+  [
+    "a malformed manifest",
+    (sourceRoot) => writeFile(path.join(sourceRoot, "generated-rules.sha256"), "not a checksum\n"),
+    "malformed checksum line"
+  ],
+  [
+    "an uppercase checksum hash",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      const firstLineEnd = content.indexOf("\n");
+      const firstLine = content
+        .slice(0, firstLineEnd)
+        .replace(/[a-f]/u, (letter) => letter.toUpperCase());
+      writeFile(manifestPath, `${firstLine}${content.slice(firstLineEnd)}`);
+    },
+    "malformed checksum line"
+  ],
+  [
+    "an unsorted manifest",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const lines = fs.readFileSync(manifestPath, "utf8").trimEnd().split("\n");
+      [lines[0], lines[1]] = [lines[1], lines[0]];
+      writeFile(manifestPath, `${lines.join("\n")}\n`);
+    },
+    "strict UTF-8 lexical order"
+  ],
+  [
+    "a manifest without one terminal LF",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      writeFile(manifestPath, content.slice(0, -1));
+    },
+    "exactly one terminal LF"
+  ],
+  [
+    "a manifest with multiple terminal LFs",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      writeFile(manifestPath, `${content}\n`);
+    },
+    "exactly one terminal LF"
+  ],
+  [
+    "a deleted requirement",
+    (sourceRoot) => fs.rmSync(path.join(sourceRoot, "requirements", "QAU001.yml")),
+    "requirements/"
+  ],
+  [
+    "an extra requirement missing from the manifest",
+    (sourceRoot) => writeFile(path.join(sourceRoot, "requirements", "QAU002.yml"), "text: Extra\n"),
+    "requirements/"
+  ],
+  [
+    "a checksum mismatch",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const lines = fs.readFileSync(manifestPath, "utf8").trimEnd().split("\n");
+      const first = lines[0] ?? "";
+      lines[0] = `${first[0] === "0" ? "1" : "0"}${first.slice(1)}`;
+      writeFile(manifestPath, `${lines.join("\n")}\n`);
+    },
+    "SHA-256 does not match"
+  ],
+  [
+    "a duplicate manifest path",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      writeFile(
+        manifestPath,
+        `${content.slice(0, -1)}\n${content.slice(0, content.indexOf("\n"))}\n`
+      );
+    },
+    "duplicate path"
+  ],
+  [
+    "a case-insensitive manifest path collision",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      writeFile(
+        manifestPath,
+        `${content.slice(0, -1)}\n${"0".repeat(64)}  RULES/DOMAINS/EDUCATION/QUESTION-AUTHORING.md\n`
+      );
+    },
+    "case-insensitive path collision"
+  ],
+  [
+    "an unsafe parent traversal path",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      writeFile(manifestPath, `${content.slice(0, -1)}\n${"0".repeat(64)}  ../outside.md\n`);
+    },
+    "noncanonical component"
+  ],
+  [
+    "a Windows alternate data stream path",
+    (sourceRoot) => {
+      const manifestPath = path.join(sourceRoot, "generated-rules.sha256");
+      const content = fs.readFileSync(manifestPath, "utf8");
+      writeFile(
+        manifestPath,
+        `${content.slice(0, -1)}\n${"0".repeat(64)}  rules/generated.md:stream\n`
+      );
+    },
+    "canonical UTF-8 repository-relative text"
+  ]
+])("apply-rules rejects %s before writing outputs", (_label, mutate, expected) =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    mutate(fixture.sourceRoot);
+    const outputsBefore = captureApplyOutputs(fixture);
+    const result = runCliStatus(["apply-rules", "--json", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(expected);
+    expect(result.stderr).toContain(path.join(fixture.sourceRoot, "README.md"));
+    expect(result.stderr).toContain("commit the changes before running apply-rules");
+    expect(captureApplyOutputs(fixture)).toEqual(outputsBefore);
+  })
+);
+
+it("apply-rules rejects a symlink or junction in the requirements tree", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    const externalRequirements = path.join(tempRoot, "external-requirements");
+    const linkPath = path.join(fixture.sourceRoot, "requirements", "linked");
+    fs.mkdirSync(externalRequirements, { recursive: true });
+    writeFile(path.join(externalRequirements, "outside.yml"), "text: Outside\n");
+    fs.symlinkSync(externalRequirements, linkPath, "junction");
+
+    const result = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("symlink or junction");
+    expect(result.stderr).toContain("requirements/linked");
+    expect(fs.existsSync(path.join(fixture.projectRoot, "AGENTS.md"))).toBe(false);
+  }));
+
+it("apply-rules rejects a declared rationale without a matching rule path", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    const orphanRationale = "rationale/domains/education/orphan.md";
+    writeFile(path.join(fixture.sourceRoot, ...orphanRationale.split("/")), "# Orphan rationale\n");
+    writeGeneratedRulesManifest(fixture.sourceRoot, [...DOORSTOP_FIXTURE_PATHS, orphanRationale]);
+    const result = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      "rationale view has no matching rules/domains/education/orphan.md"
+    );
+  }));
+
+it("apply-rules rejects symlinked ancestors of a declared generated view", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    const externalDirectory = path.join(tempRoot, "external-generated-view");
+    const declaredDirectory = path.join(fixture.sourceRoot, "rules", "domains", "education");
+    const externalRule = path.join(externalDirectory, "question-authoring.md");
+    fs.mkdirSync(externalDirectory, { recursive: true });
+    writeFile(externalRule, "# External rule\n");
+    fs.rmSync(declaredDirectory, { recursive: true });
+    fs.symlinkSync(externalDirectory, declaredDirectory, "junction");
+    const result = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("covered path or ancestor is a symlink or junction");
+    expect(result.stderr).toContain("rules/domains/education/question-authoring.md");
+  }));
+
+it("apply-rules accepts a valid CRLF manifest and does not execute source repository scripts", () =>
+  withTempRoot((tempRoot) => {
+    const executionMarker = path.join(tempRoot, "source-script-ran.txt");
+    const fixture = createLocalDoorstopProject(tempRoot, { eol: "\r\n", executionMarker });
+    const result = runCliStatus(["apply-rules", "--json", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toHaveProperty("editableBudget");
+    expect(fs.existsSync(executionMarker)).toBe(false);
+    expect(fs.existsSync(path.join(fixture.projectRoot, "AGENTS.md"))).toBe(true);
+  }));
+
+it("apply-rules rejects malformed UTF-8 in a declared source file", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    const requirementPath = path.join(fixture.sourceRoot, "requirements", "QAU001.yml");
+    fs.writeFileSync(requirementPath, Buffer.from([0xff, 0xfe]));
+    const manifestPath = path.join(fixture.sourceRoot, "generated-rules.sha256");
+    const lines = fs.readFileSync(manifestPath, "utf8").trimEnd().split("\n");
+    const index = lines.findIndex((line) => line.endsWith("  requirements/QAU001.yml"));
+    lines[index] = `${sha256(Buffer.from([0xff, 0xfe]))}  requirements/QAU001.yml`;
+    writeFile(manifestPath, `${lines.join("\n")}\n`);
+    const result = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("file is not valid UTF-8");
+  }));
+
+it("apply-rules dry-run accepts a valid manifest with unchanged JSON shape and no writes", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    const outputsBefore = captureApplyOutputs(fixture);
+    const result = runCliStatus(
+      ["apply-rules", "--dry-run", "--json", "--root", fixture.projectRoot],
+      { cwd: repoRoot, env: fixture.env }
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout);
+    expect(Object.keys(report)).toEqual([
+      "composed",
+      "repositoryOutputs",
+      "globalOutputs",
+      "changes",
+      "dryRun",
+      "budget"
+    ]);
+    expect(report.dryRun).toBe(true);
+    expect(captureApplyOutputs(fixture)).toEqual(outputsBefore);
+  }));
+
+it("apply-rules accepts a generic source manifest without Doorstop markers", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    fs.rmSync(path.join(fixture.sourceRoot, "requirements"), { recursive: true });
+    fs.rmSync(path.join(fixture.sourceRoot, "tools"), { recursive: true });
+    fs.rmSync(path.join(fixture.sourceRoot, "rationale"), { recursive: true });
+    fs.rmSync(path.join(fixture.sourceRoot, "generated-rules.sha256"));
+    writeFile(path.join(fixture.sourceRoot, "requirements", "source.yml"), "input: retained\n");
+    writeFile(path.join(fixture.sourceRoot, "rules", "generated", "view.md"), "# Generated\n");
+    writeGeneratedRulesManifest(fixture.sourceRoot, [
+      "requirements/source.yml",
+      "rules/generated/view.md"
+    ]);
+    const result = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status, result.stderr).toBe(0);
+  }));
+
+it("ordinary compose and check remain usable for an unintegrated Doorstop source", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    fs.rmSync(path.join(fixture.sourceRoot, "generated-rules.sha256"));
+    const compose = runCliStatus(["--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(compose.status, compose.stderr).toBe(0);
+    const check = runCliStatus(["check", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(check.status, check.stderr).toBe(0);
+    const outputsAfterCompose = captureApplyOutputs(fixture);
+    const apply = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(apply.status).not.toBe(0);
+    expect(apply.stderr).toContain("manifest is required for the recognized Doorstop producer");
+    expect(captureApplyOutputs(fixture)).toEqual(outputsAfterCompose);
+  }));
+
+it("apply-rules preserves ordinary local sources reached through a source-root junction", () =>
+  withTempRoot((tempRoot) => {
+    const home = path.join(tempRoot, "home");
+    const sourceTarget = path.join(tempRoot, "source-target");
+    const sourceLink = path.join(tempRoot, "source-link");
+    const projectRoot = path.join(tempRoot, "project");
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(projectRoot, { recursive: true });
+    writeBaseSource(sourceTarget);
+    fs.symlinkSync(sourceTarget, sourceLink, "junction");
+    writeFile(
+      path.join(projectRoot, "agent-ruleset.json"),
+      JSON.stringify({ sources: ["../source-link"], profile: "base" }, null, 2)
+    );
+
+    const result = runCliStatus(["apply-rules", "--root", projectRoot], {
+      cwd: repoRoot,
+      env: createCliEnv(home)
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.existsSync(path.join(projectRoot, "AGENTS.md"))).toBe(true);
+  }));
+
+it("edit-rules stays usable for stale Doorstop sources and guides edits to canonical inputs", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    writeFile(
+      path.join(fixture.sourceRoot, "requirements", "QAU001.yml"),
+      "level: 1\ntext: Stale input is still editable\n"
+    );
+    const result = runCliStatus(["edit-rules", "--root", fixture.projectRoot], {
+      cwd: repoRoot,
+      env: fixture.env
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(path.join(fixture.sourceRoot, "README.md"));
+    expect(result.stdout).toContain("canonical Doorstop requirement YAMLs");
+    expect(result.stdout).toContain(
+      "generate the rule and rationale views plus generated-rules.sha256"
+    );
+    expect(result.stdout).toContain("do not edit generated Markdown");
+    expect(result.stdout).toContain(
+      "commit the inputs, generated views, and manifest before apply-rules"
+    );
+    expect(result.stdout).not.toContain("commit and push");
+  }));
+
+itGitWorkspace(
+  "apply-rules pushes a valid Doorstop manifest from a local bare GitHub workspace",
+  () =>
+    withTempRoot((tempRoot) => {
+      const fixture = createGithubWorkspaceFixture(tempRoot);
+      const executionMarker = path.join(tempRoot, "source-script-ran.txt");
+      writeDoorstopSource(fixture.workspaceRoot, { executionMarker });
+      runGit(["add", "."], { cwd: fixture.workspaceRoot, env: fixture.env });
+      runGit(["commit", "-m", "Add verified Doorstop source views"], {
+        cwd: fixture.workspaceRoot,
+        env: {
+          ...fixture.env,
+          GIT_AUTHOR_NAME: "Test User",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test User",
+          GIT_COMMITTER_EMAIL: "test@example.com"
+        }
+      });
+      const localHead = runGit(["rev-parse", "HEAD"], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      const result = runCliStatus(["apply-rules", "--json", "--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: fixture.env
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(getRemoteBranchSha(fixture)).toBe(localHead);
+      expect(fs.existsSync(executionMarker)).toBe(false);
+      expect(fs.existsSync(path.join(fixture.projectRoot, "AGENTS.md"))).toBe(true);
+    })
+);
+
+itGitWorkspace("a later stale source prevents an earlier GitHub workspace push", () =>
+  withTempRoot((tempRoot) => {
+    const first = createGithubWorkspaceFixture(tempRoot);
+    const second = createGithubWorkspaceFixture(tempRoot, { repo: "second-repo" });
+    writeFile(
+      path.join(first.projectRoot, "agent-ruleset.json"),
+      JSON.stringify({ sources: [first.source, second.source], profile: "base" }, null, 2)
+    );
+    commitFile(first.workspaceRoot, "rules/global/only.md", "# Ahead\nFirst source\n", first.env);
+    writeDoorstopSource(second.workspaceRoot);
+    writeFile(
+      path.join(second.workspaceRoot, "requirements", "QAU001.yml"),
+      "level: 1\ntext: Stale requirement\n"
+    );
+    runGit(["add", "."], { cwd: second.workspaceRoot, env: second.env });
+    runGit(["commit", "-m", "Commit stale later source"], {
+      cwd: second.workspaceRoot,
+      env: {
+        ...second.env,
+        GIT_AUTHOR_NAME: "Test User",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test User",
+        GIT_COMMITTER_EMAIL: "test@example.com"
+      }
+    });
+    const outputsBefore = captureApplyOutputs(first);
+    const firstRemoteBefore = getRemoteBranchSha(first);
+    const secondRemoteBefore = getRemoteBranchSha(second);
+    const result = runCliStatus(["apply-rules", "--root", first.projectRoot], {
+      cwd: repoRoot,
+      env: first.env
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("SHA-256 does not match");
+    expect(getRemoteBranchSha(first)).toBe(firstRemoteBefore);
+    expect(getRemoteBranchSha(second)).toBe(secondRemoteBefore);
+    expect(captureApplyOutputs(first)).toEqual(outputsBefore);
+  })
+);
+
+itGitWorkspace(
+  "a fast-forward that introduces a stale manifest blocks push and output writes",
+  () =>
+    withTempRoot((tempRoot) => {
+      const fixture = createGithubWorkspaceFixture(tempRoot);
+      writeDoorstopSource(fixture.workspaceRoot);
+      runGit(["add", "."], { cwd: fixture.workspaceRoot, env: fixture.env });
+      runGit(["commit", "-m", "Add valid generated source views"], {
+        cwd: fixture.workspaceRoot,
+        env: {
+          ...fixture.env,
+          GIT_AUTHOR_NAME: "Test User",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test User",
+          GIT_COMMITTER_EMAIL: "test@example.com"
+        }
+      });
+      runGit(["push", "origin", fixture.defaultBranch], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      prepareRemoteWriter(fixture);
+      writeFile(
+        path.join(fixture.seedRoot, "requirements", "QAU001.yml"),
+        "level: 1\ntext: Remote stale requirement\n"
+      );
+      runGit(["add", "requirements/QAU001.yml"], { cwd: fixture.seedRoot, env: fixture.env });
+      runGit(["commit", "-m", "Introduce stale remote source"], {
+        cwd: fixture.seedRoot,
+        env: {
+          ...fixture.env,
+          GIT_AUTHOR_NAME: "Test User",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test User",
+          GIT_COMMITTER_EMAIL: "test@example.com"
+        }
+      });
+      runGit(["push", "origin", fixture.defaultBranch], {
+        cwd: fixture.seedRoot,
+        env: fixture.env
+      });
+      const remoteStaleHead = getRemoteBranchSha(fixture);
+      const outputsBefore = captureApplyOutputs(fixture);
+
+      const result = runCliStatus(["apply-rules", "--root", fixture.projectRoot], {
+        cwd: repoRoot,
+        env: fixture.env
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("SHA-256 does not match");
+      expect(getRemoteBranchSha(fixture)).toBe(remoteStaleHead);
+      expect(runGit(["rev-parse", "HEAD"], { cwd: fixture.workspaceRoot, env: fixture.env })).toBe(
+        remoteStaleHead
+      );
+      expect(captureApplyOutputs(fixture)).toEqual(outputsBefore);
+    })
+);
+
+itGitWorkspace(
+  "apply-rules dry-run rejects a stale manifest without changing refs, status, or outputs",
+  () =>
+    withTempRoot((tempRoot) => {
+      const fixture = createGithubWorkspaceFixture(tempRoot);
+      writeDoorstopSource(fixture.workspaceRoot);
+      runGit(["add", "."], { cwd: fixture.workspaceRoot, env: fixture.env });
+      runGit(["commit", "-m", "Add valid generated source views"], {
+        cwd: fixture.workspaceRoot,
+        env: {
+          ...fixture.env,
+          GIT_AUTHOR_NAME: "Test User",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test User",
+          GIT_COMMITTER_EMAIL: "test@example.com"
+        }
+      });
+      runGit(["push", "origin", fixture.defaultBranch], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      const requirementPath = path.join(fixture.workspaceRoot, "requirements", "QAU001.yml");
+      writeFile(requirementPath, "level: 1\ntext: Stale dry-run requirement\n");
+      const outputsBefore = captureApplyOutputs(fixture);
+      const remoteBefore = getRemoteBranchSha(fixture);
+      const headBefore = runGit(["rev-parse", "HEAD"], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      const trackingBefore = runGit(["rev-parse", `refs/remotes/origin/${fixture.defaultBranch}`], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      const statusBefore = runGit(["status", "--porcelain"], {
+        cwd: fixture.workspaceRoot,
+        env: fixture.env
+      });
+      const tracePath = path.join(tempRoot, "stale-dry-run-git-trace.log");
+      const result = runCliStatus(
+        ["apply-rules", "--dry-run", "--json", "--root", fixture.projectRoot],
+        { cwd: repoRoot, env: { ...fixture.env, GIT_TRACE: tracePath } }
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("SHA-256 does not match");
+      expect(getRemoteBranchSha(fixture)).toBe(remoteBefore);
+      expect(runGit(["rev-parse", "HEAD"], { cwd: fixture.workspaceRoot, env: fixture.env })).toBe(
+        headBefore
+      );
+      expect(
+        runGit(["rev-parse", `refs/remotes/origin/${fixture.defaultBranch}`], {
+          cwd: fixture.workspaceRoot,
+          env: fixture.env
+        })
+      ).toBe(trackingBefore);
+      expect(
+        runGit(["status", "--porcelain"], { cwd: fixture.workspaceRoot, env: fixture.env })
+      ).toBe(statusBefore);
+      expect(captureApplyOutputs(fixture)).toEqual(outputsBefore);
+      expect(fs.readFileSync(tracePath, "utf8")).not.toMatch(
+        /built-in: git (fetch|checkout|merge|push)/u
+      );
+    })
+);
+
+it("apply-rules detects a generated source mutation during final budget measurement", () =>
+  withTempRoot((tempRoot) => {
+    const fixture = createLocalDoorstopProject(tempRoot);
+    const hookPath = path.join(tempRoot, "mutate-on-budget-read.cjs");
+    const markerPath = path.join(tempRoot, "mutation-happened.txt");
+    const hook = `
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const trigger = ${JSON.stringify(path.join(fixture.sourceRoot, "rules", "global", "only.md"))};
+const requirement = ${JSON.stringify(path.join(fixture.sourceRoot, "requirements", "QAU002.yml"))};
+const generatedRule = ${JSON.stringify(path.join(fixture.sourceRoot, "rules", "domains", "education", "question-authoring.md"))};
+const manifest = ${JSON.stringify(path.join(fixture.sourceRoot, "generated-rules.sha256"))};
+const marker = ${JSON.stringify(markerPath)};
+const originalReadFileSync = fs.readFileSync.bind(fs);
+let reads = 0;
+let changed = false;
+fs.readFileSync = function (file, ...args) {
+  const result = originalReadFileSync(file, ...args);
+  if (!changed && path.resolve(String(file)) === path.resolve(trigger) && ++reads === 4) {
+    changed = true;
+    const updatedRequirement = Buffer.from("level: 1\\ntext: Added during measurement\\n", "utf8");
+    const updatedRule = Buffer.from("# Question authoring\\nChanged during measurement.\\n", "utf8");
+    fs.writeFileSync(requirement, updatedRequirement);
+    fs.writeFileSync(generatedRule, updatedRule);
+    const manifestLines = originalReadFileSync(manifest, "utf8").trimEnd().split("\\n");
+    const changedPaths = new Set([
+      "requirements/QAU002.yml",
+      "rules/domains/education/question-authoring.md"
+    ]);
+    const unchangedLines = manifestLines.filter((line) => !changedPaths.has(line.slice(66)));
+    const changedFiles = [
+      ["requirements/QAU002.yml", updatedRequirement],
+      ["rules/domains/education/question-authoring.md", updatedRule]
+    ];
+    for (const [relativePath, bytes] of changedFiles) {
+      const digest = crypto.createHash("sha256").update(bytes).digest("hex");
+      unchangedLines.push(digest + "  " + relativePath);
+    }
+    const sortedLines = unchangedLines.sort((left, right) =>
+      Buffer.compare(Buffer.from(left.slice(66)), Buffer.from(right.slice(66)))
+    );
+    fs.writeFileSync(manifest, sortedLines.join("\\n") + "\\n");
+    fs.writeFileSync(marker, "mutated");
+  }
+  return result;
+};
+`;
+    writeFile(hookPath, hook);
+    const outputsBefore = captureApplyOutputs(fixture);
+    const result = runCliStatusWithPreload(
+      hookPath,
+      ["apply-rules", "--root", fixture.projectRoot],
+      { cwd: repoRoot, env: fixture.env }
+    );
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("Editable source or generated-rules manifest changed");
+    expect(fs.existsSync(markerPath)).toBe(true);
+    expect(captureApplyOutputs(fixture)).toEqual(outputsBefore);
+  }));
 
 itGitWorkspace("check-budget rejects a detached or non-canonical GitHub workspace", () =>
   withTempRoot((tempRoot) => {
